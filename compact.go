@@ -70,6 +70,11 @@ func validate(summary string, resp *provider.Response, input string) error {
 
 // compact folds old items into one summary item. force halves keep_tokens.
 func (a *Agent) compact(ctx context.Context, force bool) error {
+	if a.OnCompact != nil { // the embedder may want to save what the summary drops
+		if err := a.OnCompact(ctx, cloneItems(a.items)); err != nil {
+			return err
+		}
+	}
 	keep := a.Cfg.Compaction.KeepTokens
 	if force {
 		keep /= 2

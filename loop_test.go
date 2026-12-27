@@ -416,3 +416,52 @@ func TestPreToolBlocksAndRunToolError(t *testing.T) {
 		t.Fatalf("transcript: %s", s)
 	}
 }
+
+// OnCompact runs before a compaction the loop starts itself, with the items as
+// they are; an error from it aborts the compaction.
+func TestOnCompactRunsBeforeCompaction(t *testing.T) {
+	big := strings.Repeat("x", 4000)
+	f := &fake{step: func(n int, r provider.Request) (*provider.Response, error) {
+		switch {
+		case len(r.Tools) == 0:
+			return say("short summary"), nil
+		case n == 1:
+			return nil, &provider.Error{Status: 400, Body: "prompt is too long: 300000 tokens > 200000 maximum"}
+		}
+		return say("fine"), nil
+	}}
+	a := newTestAgent(t, DefaultConfig(), f)
+	a.Cfg.Compaction.KeepTokens = 100
+	for i := 0; i < 4; i++ {
+		a.items = append(a.items, Item{Role: "assistant", Parts: []Part{{Type: "text", Text: big}}}, Item{Role: "user", Parts: []Part{{Type: "text", Text: big}}})
+	}
+	var got int
+	a.OnCompact = func(_ context.Context, items []Item) error {
+		got = len(items)
+		return nil
+	}
+	if r := a.Run(context.Background()); r.Status != "done" || a.m.Compactions != 1 {
+		t.Fatalf("%+v compactions=%d", r, a.m.Compactions)
+	}
+	if got != 9 { // TASKTEXT and the eight big items
+		t.Fatalf("OnCompact saw %d items", got)
+	}
+}
+
+func TestOnCompactErrorAbortsCompaction(t *testing.T) {
+	f := &fake{step: func(n int, r provider.Request) (*provider.Response, error) {
+		if len(r.Tools) == 0 {
+			return say("s"), nil
+		}
+		return nil, &provider.Error{Status: 400, Body: "prompt is too long"}
+	}}
+	a := newTestAgent(t, DefaultConfig(), f)
+	a.Cfg.Compaction.KeepTokens = 10
+	for i := 0; i < 3; i++ {
+		a.items = append(a.items, Item{Role: "assistant", Parts: []Part{{Type: "text", Text: strings.Repeat("y", 4000)}}}, Item{Role: "user", Parts: []Part{{Type: "text", Text: "u"}}})
+	}
+	a.OnCompact = func(context.Context, []Item) error { return errors.New("save failed") }
+	if r := a.Run(context.Background()); r.Status != "context_full" {
+		t.Fatalf("%+v", r)
+	}
+}

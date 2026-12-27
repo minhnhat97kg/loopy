@@ -40,6 +40,10 @@ type Agent struct {
 	Tools   []provider.Tool
 	PreTool func(name, input string) string
 	RunTool func(ctx context.Context, name, input string) (string, error)
+	// OnCompact, when set, runs before a compaction the loop starts itself (the
+	// threshold check and the overflow recovery), not before the Compact command.
+	// It gets the items as they are now; an error aborts the compaction.
+	OnCompact   func(ctx context.Context, items []Item) error
 	OnText      func(string) // the reply's text as the model streams it; may be nil
 	OnReasoning func(string) // the model's reasoning/thinking as it streams; may be nil
 	Sleep       func(context.Context, time.Duration)
