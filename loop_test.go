@@ -3,6 +3,7 @@ package loopy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -345,5 +346,73 @@ func TestConfigOverridesAndEnv(t *testing.T) {
 	env := filterEnv([]string{"PATH=/bin", "MY_API_KEY=s", "HOME=/h", "OTHER=1"}, EnvPolicy{Inherit: "all", Exclude: []string{"*KEY*"}, Set: map[string]string{"A": "b"}})
 	if strings.Join(env, " ") != "PATH=/bin HOME=/h OTHER=1 A=b" {
 		t.Fatalf("%v", env)
+	}
+}
+
+func toolUse(id, name string, in any) *provider.Response {
+	b, _ := json.Marshal(in)
+	return &provider.Response{Item: Item{Role: "assistant", Parts: []Part{{Type: "tool_use", ID: id, Name: name, Input: b}}}, Usage: provider.Usage{Input: 100, Output: 10}}
+}
+
+// A call that is not bash goes to RunTool, and the transcript keeps the real
+// tool_use and tool_result; the tools are offered to the model.
+func TestExtraToolsDispatch(t *testing.T) {
+	f := &fake{step: func(n int, _ provider.Request) (*provider.Response, error) {
+		if n == 1 {
+			return toolUse("t1", "memory", map[string]any{"action": "find"}), nil
+		}
+		return say("done"), nil
+	}}
+	a := newTestAgent(t, DefaultConfig(), f)
+	a.Tools = []provider.Tool{{Name: "memory", Description: "d", Schema: json.RawMessage(`{}`)}}
+	var got string
+	a.RunTool = func(_ context.Context, name, input string) (string, error) {
+		got = name + " " + input
+		return "found it", nil
+	}
+	if r := a.Run(context.Background()); r.Status != "done" {
+		t.Fatal(r)
+	}
+	if got != `memory {"action":"find"}` {
+		t.Fatal(got)
+	}
+	if tools := f.reqs[0].Tools; len(tools) != 2 || tools[1].Name != "memory" {
+		t.Fatalf("tools offered: %+v", tools)
+	}
+	b, _ := os.ReadFile(a.S.p("transcript.json"))
+	s := string(b)
+	if !strings.Contains(s, `"name":"memory"`) || !strings.Contains(s, `"id":"t1"`) || !strings.Contains(s, "found it") {
+		t.Fatalf("transcript: %s", s)
+	}
+}
+
+// PreTool blocks the call before RunTool sees it; a RunTool error is an error result.
+func TestPreToolBlocksAndRunToolError(t *testing.T) {
+	f := &fake{step: func(n int, _ provider.Request) (*provider.Response, error) {
+		switch n {
+		case 1:
+			return toolUse("t1", "memory", map[string]any{}), nil
+		case 2:
+			return toolUse("t2", "memory", map[string]any{}), nil
+		}
+		return say("done"), nil
+	}}
+	a := newTestAgent(t, DefaultConfig(), f)
+	var ran int
+	a.PreTool = func(name, _ string) string {
+		if ran == 0 {
+			ran++
+			return "not now"
+		}
+		return ""
+	}
+	a.RunTool = func(context.Context, string, string) (string, error) { return "", errors.New("bad args") }
+	if r := a.Run(context.Background()); r.Status != "done" {
+		t.Fatal(r)
+	}
+	b, _ := os.ReadFile(a.S.p("transcript.json"))
+	s := string(b)
+	if !strings.Contains(s, "not now") || !strings.Contains(s, "bad args") || !strings.Contains(s, `"is_error":true`) {
+		t.Fatalf("transcript: %s", s)
 	}
 }

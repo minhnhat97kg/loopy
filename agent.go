@@ -31,9 +31,15 @@ type Agent struct {
 	S           *Session
 	Cfg         Config
 	P           provider.Provider
-	Out         io.Writer               // one activity line per call and turn; may be nil
-	PreBash     func(cmd string) string // non-empty return blocks the command and is shown to the model
-	PostBash    func(cmd, output string)
+	Out      io.Writer // one activity line per call and turn; may be nil
+	PreBash  func(cmd string) string // non-empty return blocks the command and is shown to the model
+	PostBash func(cmd, output string)
+	// Tools are offered to the model next to bash; RunTool runs a call that is not bash.
+	// PreTool, when set, is asked before every call that is not bash (bash has PreBash):
+	// a non-empty return blocks the call and is shown to the model.
+	Tools   []provider.Tool
+	PreTool func(name, input string) string
+	RunTool func(ctx context.Context, name, input string) (string, error)
 	OnText      func(string) // the reply's text as the model streams it; may be nil
 	OnReasoning func(string) // the model's reasoning/thinking as it streams; may be nil
 	Sleep       func(context.Context, time.Duration)
@@ -256,11 +262,14 @@ func bashTool() provider.Tool {
 
 func (a *Agent) execCall(ctx context.Context, c Part) (Part, bool) {
 	res := Part{Type: "tool_result", ID: c.ID}
+	if c.Name != "bash" {
+		return a.execTool(ctx, c, res)
+	}
 	var in struct {
 		Command  string `json:"command"`
 		TimeoutS int    `json:"timeout_s"`
 	}
-	if c.Name != "bash" || json.Unmarshal(c.Input, &in) != nil || in.Command == "" {
+	if json.Unmarshal(c.Input, &in) != nil || in.Command == "" {
 		res.IsError, res.Text = true, "[harness] only the bash tool exists; call it with {\"command\": \"...\"}"
 		return res, true
 	}
@@ -295,6 +304,33 @@ func (a *Agent) execCall(ctx context.Context, c Part) (Part, bool) {
 	return res, true
 }
 
+// execTool runs a call that is not bash through RunTool. PreTool, when set,
+// blocks the call first. A tool the embedder does not know is RunTool's to
+// answer: an old transcript may name a tool that has since been renamed.
+func (a *Agent) execTool(ctx context.Context, c Part, res Part) (Part, bool) {
+	if a.PreTool != nil {
+		if why := a.PreTool(c.Name, string(c.Input)); why != "" {
+			res.IsError, res.Text = true, why
+			return res, true
+		}
+	}
+	if a.RunTool == nil {
+		res.IsError, res.Text = true, "[harness] no tool "+c.Name
+		return res, true
+	}
+	out, err := a.RunTool(ctx, c.Name, string(c.Input))
+	if ctx.Err() != nil {
+		return res, false
+	}
+	if err != nil {
+		res.IsError, res.Text = true, err.Error()
+		return res, true
+	}
+	res.Text = out
+	a.trace.Journal("tool", a.m.Turn, map[string]any{"tool": c.Name, "input": string(c.Input)})
+	return res, true
+}
+
 func hasAny(s string, subs ...string) bool {
 	for _, x := range subs {
 		if strings.Contains(s, x) {
@@ -314,7 +350,7 @@ func (a *Agent) callModel(ctx context.Context) (*provider.Response, string) {
 		sent := cloneItems(a.items)
 		callStart := time.Now()
 		resp, err := a.P.Call(ctx, provider.Request{Model: a.Cfg.Model, System: a.system, MaxTokens: a.Cfg.MaxTokens, Effort: a.Cfg.Effort, OnText: a.OnText, OnReasoning: a.OnReasoning, Items: sent,
-			Tools: []provider.Tool{bashTool()}, OnBody: func(b []byte) { a.trace.Request(a.m.Turn, b) }})
+			Tools: append([]provider.Tool{bashTool()}, a.Tools...), OnBody: func(b []byte) { a.trace.Request(a.m.Turn, b) }})
 		if err == nil {
 			a.account(resp.Usage)
 			callElapsed := time.Since(callStart)
