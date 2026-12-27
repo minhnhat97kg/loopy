@@ -130,8 +130,35 @@ func (a *Agent) elapsed() float64 { return a.base + time.Since(a.start).Seconds(
 
 func (a *Agent) logf(format string, args ...any) {
 	if a.Out != nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
 		fmt.Fprintf(a.Out, format+"\n", args...)
 	}
+}
+
+// execCalls runs the calls of one response at the same time; the results keep
+// the order of the calls. A cancelled call cancels the whole batch.
+func (a *Agent) execCalls(ctx context.Context, calls []Part) (Item, bool) {
+	out := make([]Part, len(calls))
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	cancelled := false
+	for i, c := range calls {
+		wg.Add(1)
+		go func(i int, c Part) {
+			defer wg.Done()
+			r, ok := a.execCall(ctx, c)
+			mu.Lock()
+			out[i] = r
+			cancelled = cancelled || !ok
+			mu.Unlock()
+		}(i, c)
+	}
+	wg.Wait()
+	if cancelled {
+		return Item{Role: "user"}, false
+	}
+	return Item{Role: "user", Parts: out}, true
 }
 
 // appendText adds text to the last user item, or starts one (an assistant item may not be last).
@@ -219,14 +246,10 @@ func (a *Agent) loop(ctx context.Context) Result {
 		}
 		a.empty = 0
 		a.items = append(a.items, resp.Item)
-		results := Item{Role: "user"}
-		for _, c := range calls {
-			r, ok := a.execCall(ctx, c)
-			if !ok {
-				a.save()
-				return Result{Status: "cancelled"}
-			}
-			results.Parts = append(results.Parts, r)
+		results, ok := a.execCalls(ctx, calls)
+		if !ok {
+			a.save()
+			return Result{Status: "cancelled"}
 		}
 		a.items = append(a.items, results)
 		a.finishTurn(true)
@@ -287,8 +310,10 @@ func (a *Agent) execCall(ctx context.Context, c Part) (Part, bool) {
 		in.TimeoutS = a.Cfg.BashTimeoutS
 	}
 	in.TimeoutS = max(1, min(in.TimeoutS, maxTimeout))
+	a.mu.Lock()
 	a.m.ToolCalls++
 	out := a.S.p(fmt.Sprintf("log/outputs/%d.txt", a.m.ToolCalls))
+	a.mu.Unlock()
 	a.logf("[turn %d] bash: %s", a.m.Turn, strings.SplitN(in.Command, "\n", 2)[0])
 	env := append(filterEnv(os.Environ(), a.Cfg.ShellEnvironmentPolicy), "FREEHAND_SESSION="+a.S.Dir)
 	tail, err := runBash(ctx, in.Command, a.Cfg.Workdir, env, time.Duration(in.TimeoutS)*time.Second, out)

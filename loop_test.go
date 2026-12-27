@@ -465,3 +465,52 @@ func TestOnCompactErrorAbortsCompaction(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 }
+
+// The calls of one response run at the same time; the results keep the order
+// of the calls.
+func TestParallelToolCalls(t *testing.T) {
+	two := &provider.Response{Item: Item{Role: "assistant", Parts: []Part{
+		{Type: "tool_use", ID: "t1", Name: "memory", Input: json.RawMessage(`{}`)},
+		{Type: "tool_use", ID: "t2", Name: "memory", Input: json.RawMessage(`{}`)},
+	}}, Usage: provider.Usage{Input: 100, Output: 10}}
+	f := &fake{step: func(n int, _ provider.Request) (*provider.Response, error) {
+		if n == 1 {
+			return two, nil
+		}
+		return say("done"), nil
+	}}
+	a := newTestAgent(t, DefaultConfig(), f)
+	a.Tools = []provider.Tool{{Name: "memory", Description: "d", Schema: json.RawMessage(`{}`)}}
+	var mu sync.Mutex
+	started, finished, peak := 0, 0, 0
+	a.RunTool = func(_ context.Context, name, input string) (string, error) {
+		mu.Lock()
+		started++
+		if started-finished > peak {
+			peak = started - finished
+		}
+		mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		finished++
+		mu.Unlock()
+		return "ok", nil
+	}
+	if r := a.Run(context.Background()); r.Status != "done" {
+		t.Fatal(r)
+	}
+	if peak < 2 {
+		t.Fatalf("the two calls did not run at the same time (peak %d)", peak)
+	}
+	var ids []string
+	for _, it := range a.items {
+		for _, p := range it.Parts {
+			if p.Type == "tool_result" {
+				ids = append(ids, p.ID)
+			}
+		}
+	}
+	if len(ids) != 2 || ids[0] != "t1" || ids[1] != "t2" {
+		t.Fatalf("results out of order: %v", ids)
+	}
+}
